@@ -122,10 +122,35 @@ jobs:
         with:
           javascript: 'true'
       - run: pnpm run check:typescript-policy
-      - run: pnpm run check:types
-      - run: pnpm --filter fujimod run build
-      - run: mise run javascript-lint
-      - run: pnpm --filter fujimod-web exec -- playwright install --with-deps chromium
+      - name: Type-check standalone TypeScript projects in parallel
+        run: node scripts/ci/check-types.ts --phase standalone
+      - name: Build instrumented Wasm once, then type-check and lint against it
+        run: |
+          node scripts/ci/check-types.ts --phase testing
+          node scripts/ci/lint.ts --skip-testing-build --skip-restore-build
+      - name: Build production Wasm once, then type-check production consumers
+        if: ${{ !cancelled() }}
+        run: node scripts/ci/check-types.ts --phase production
+      - name: Restore Playwright Chromium cache
+        id: playwright-cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - if: ${{ !cancelled() }}
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            pnpm --filter fujimod-web exec -- playwright install-deps chromium
+          else
+            pnpm --filter fujimod-web exec -- playwright install --with-deps chromium
+          fi
+      - name: Save Playwright Chromium cache
+        if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true' && !cancelled()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
       - if: ${{ !cancelled() }}
         run: mise run web-check
       - if: ${{ !cancelled() }}
