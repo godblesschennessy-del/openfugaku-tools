@@ -12,8 +12,11 @@ inputs:
     default: 'true'
 outputs:
   compiler-cache-save-key:
-    description: Archive key to populate when the Linux x64 compiler cache lacks an exact hit
+    description: Archive key to populate when the host compiler cache lacks an exact hit
     value: ${{ steps.compiler-cache.outputs.cache-hit != 'true' && steps.compiler-cache.outputs.cache-primary-key || '' }}
+  ccache-save-key:
+    description: Archive key to populate when the host C/C++ ccache lacks an exact hit
+    value: ${{ steps.ccache.outputs.cache-hit != 'true' && steps.ccache.outputs.cache-primary-key || '' }}
 runs:
   using: composite
   steps:
@@ -65,18 +68,30 @@ runs:
       run: |
         {
           echo "SCCACHE_DIR=$HOME/.cache/fujimod-sccache"
-          echo SCCACHE_CACHE_SIZE=1G
+          echo SCCACHE_CACHE_SIZE=4G
           echo RUSTC_WRAPPER=sccache
           echo CARGO_INCREMENTAL=0
+          echo "CCACHE_DIR=$HOME/.cache/fujimod-ccache"
+          echo CCACHE_MAXSIZE=2G
+          echo CMAKE_C_COMPILER_LAUNCHER=ccache
+          echo CMAKE_CXX_COMPILER_LAUNCHER=ccache
         } >> "$GITHUB_ENV"
     - name: Restore compiler cache bundle
       id: compiler-cache
-      if: inputs.build == 'true' && runner.os == 'Linux' && runner.arch == 'X64'
+      if: inputs.build == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.SCCACHE_DIR }}
-        key: sccache-disk-v1-linux-x64-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-        restore-keys: sccache-disk-v1-linux-x64-
+        key: sccache-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+        restore-keys: sccache-disk-v2-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore C/C++ ccache bundle
+      id: ccache
+      if: inputs.build == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.CCACHE_DIR }}
+        key: ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml', 'crates/emulator-cpu-unicorn/**', 'crates/emulator-cpu-dynarmic/**') }}
+        restore-keys: ccache-v1-${{ runner.os }}-${{ runner.arch }}-
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       if: inputs.build == 'true'
       with:
