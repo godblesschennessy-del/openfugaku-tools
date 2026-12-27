@@ -21,28 +21,30 @@ env:
   RUST_BACKTRACE: '1'
   WRANGLER_SEND_METRICS: 'false'
 jobs:
-  python-quality:
-    name: Python lint, format and types
+  changes:
+    name: Detect affected suites
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      rust_quality: ${{ steps.detect.outputs.rust_quality }}
+      rust_tests: ${{ steps.detect.outputs.rust_tests }}
+      rust_doc_tests: ${{ steps.detect.outputs.rust_doc_tests }}
+      desktop_app: ${{ steps.detect.outputs.desktop_app }}
+      python_quality: ${{ steps.detect.outputs.python_quality }}
+      python_tests: ${{ steps.detect.outputs.python_tests }}
+      javascript_quality: ${{ steps.detect.outputs.javascript_quality }}
+      javascript_tests: ${{ steps.detect.outputs.javascript_tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Merge onto main
         if: (inputs.merge || '') != ''
         env:
           MAIN: ${{ inputs.merge }}
-        # PR CI's merge, repeated here: the pull request's head checked out
-        # as usual (shallow, with its Git LFS files), the history the merge
-        # needs fetched without blobs, main's head merged in, then submodules
-        # and Git LFS files brought to the merged tree. Inline, because the
-        # pull request's own checkout may predate any shared script.
-        # Blobs come lazily from GitHub, which can refuse such a fetch
-        # ("upload-pack: not our ref"). A merge that stops without conflicted
-        # files is retried after fetching main and the head with all their
-        # blobs; network failures are retried too.
         run: &merge-onto-main |
           merged=; filter=--filter=blob:none; extra=
           for attempt in 1 2 3 4; do
@@ -65,6 +67,29 @@ jobs:
           if [ -d .git/modules ]; then git submodule update --init --recursive; fi
           if git config --get filter.lfs.smudge > /dev/null; then git lfs checkout; fi
           echo "Testing $(git rev-parse HEAD), main $MAIN merged in"
+      - id: detect
+        env:
+          BASE: ${{ inputs.merge || '' }}
+        run: |
+          node --test scripts/ci/changes.test.ts
+          node scripts/ci/changes.ts "$BASE" | tee -a "$GITHUB_OUTPUT"
+
+  python-quality:
+    needs: changes
+    if: needs.changes.outputs.python_quality == 'true'
+    name: Python lint, format and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'
@@ -77,6 +102,8 @@ jobs:
 
   rust-quality:
     name: Rust format and Clippy
+    needs: changes
+    if: needs.changes.outputs.rust_quality == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -107,6 +134,8 @@ jobs:
 
   javascript-quality:
     name: TypeScript lint, format and types
+    needs: changes
+    if: needs.changes.outputs.javascript_quality == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -162,6 +191,8 @@ jobs:
   # in the build job because nextest cannot archive them.
   rust-test-build:
     name: Rust test build
+    needs: changes
+    if: needs.changes.outputs.rust_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -194,6 +225,8 @@ jobs:
 
   rust-doc-tests:
     name: Rust doc tests
+    needs: changes
+    if: needs.changes.outputs.rust_doc_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -375,6 +408,8 @@ jobs:
 
   desktop-app:
     name: Desktop app tests
+    needs: changes
+    if: needs.changes.outputs.desktop_app == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -396,6 +431,8 @@ jobs:
 
   python-tests:
     name: Python tests
+    needs: changes
+    if: needs.changes.outputs.python_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -419,6 +456,8 @@ jobs:
 
   javascript-tests:
     name: JavaScript Node tests
+    needs: changes
+    if: needs.changes.outputs.javascript_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -440,6 +479,8 @@ jobs:
 
   rust-wasm-tests:
     name: Rust Wasm tests
+    needs: changes
+    if: needs.changes.outputs.javascript_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -460,6 +501,8 @@ jobs:
 
   web-tests:
     name: Web tests, build and USB sharing
+    needs: changes
+    if: needs.changes.outputs.javascript_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -492,6 +535,7 @@ jobs:
     if: always()
     needs:
       [
+        changes,
         python-quality,
         rust-quality,
         javascript-quality,
@@ -517,10 +561,28 @@ jobs:
         run: |
           # Only an explicit false from a successful plan permits a skipped suite.
           jq -e '
-            .["companion-plan"].outputs as $plan |
+            .["companion-plan"].outputs as $cplan |
+            .["changes"].outputs as $splan |
+            {
+              "python-quality": "python_quality",
+              "rust-quality": "rust_quality",
+              "javascript-quality": "javascript_quality",
+              "rust-test-build": "rust_tests",
+              "rust-tests": "rust_tests",
+              "rust-doc-tests": "rust_doc_tests",
+              "desktop-app": "desktop_app",
+              "python-tests": "python_tests",
+              "javascript-tests": "javascript_tests",
+              "rust-wasm-tests": "javascript_tests",
+              "web-tests": "javascript_tests"
+            } as $map |
             all(to_entries[];
               if (.key | test("^companion-(core|apple|android)$")) then
-                $plan[.key | sub("^companion-"; "")] as $run |
+                $cplan[.key | sub("^companion-"; "")] as $run |
+                ($run == "true" and .value.result == "success") or
+                ($run == "false" and .value.result == "skipped")
+              elif ($map[.key] != null) then
+                $splan[$map[.key]] as $run |
                 ($run == "true" and .value.result == "success") or
                 ($run == "false" and .value.result == "skipped")
               else .value.result == "success" end)
