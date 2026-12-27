@@ -68,6 +68,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'
+          mise-tools: node pnpm python uv rust
       - run: mise run python-lint
       - if: ${{ !cancelled() }}
         run: mise run python-format-check
@@ -121,6 +122,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'
+          mise-tools: node pnpm python uv rust
       - run: pnpm run check:typescript-policy
       - name: Type-check standalone TypeScript projects in parallel
         run: node scripts/ci/check-types.ts --phase standalone
@@ -299,21 +301,19 @@ jobs:
           script: mise run companion-test-android
 
   rust-tests:
-    name: Rust tests ${{ matrix.shard }}/3
+    name: Rust tests ${{ matrix.shard }}/6
     needs: rust-test-build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-          submodules: recursive
-          lfs: true
       - name: Merge onto main
         if: (inputs.merge || '') != ''
         env:
@@ -322,6 +322,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           build: 'false'
+          mise-tools: 'github:nextest-rs/nextest'
       # A throttled restore can report a successful step with no matched key.
       # Retry GitHub only. A catalog edit can leave the update bytes unchanged,
       # so allow an older library and check its bytes against this checkout.
@@ -367,7 +368,7 @@ jobs:
       - name: Run Rust test shard with public firmware
         env:
           FUJIMOD_FIRMWARE_LIBRARY: ${{ github.workspace }}/target/ci-firmware
-        run: mise run rust-test-shard -- ${{ matrix.shard }}/3
+        run: mise run rust-test-shard -- ${{ matrix.shard }}/6
       - name: List the tests that returned early
         if: always()
         run: node scripts/ci/skipped-tests.ts target/nextest/ci/junit.xml >> "$GITHUB_STEP_SUMMARY"
@@ -396,7 +397,7 @@ jobs:
   python-tests:
     name: Python tests
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -410,12 +411,16 @@ jobs:
           MAIN: ${{ inputs.merge }}
         run: *merge-onto-main
       - uses: ./.github/actions/setup
-      - run: mise run python-test
+        with:
+          mise-tools: 'node pnpm python uv rust cmake ninja conda:clang conda:lld conda:ccache conda:ffmpeg conda:protobuf'
+      - run: mise run python-build-test
+      - name: Run pytest in parallel across available cores
+        run: uv run --locked --with pytest-xdist pytest -n auto
 
   javascript-tests:
-    name: JavaScript and Wasm tests
+    name: JavaScript Node tests
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -430,11 +435,49 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'
+          mise-tools: node pnpm python uv rust
       - run: mise run javascript-node-test
-      - if: ${{ !cancelled() }}
-        run: mise run rust-wasm-test
-      - if: ${{ !cancelled() }}
-        run: mise run web-test
+
+  rust-wasm-tests:
+    name: Rust Wasm tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
+      - uses: ./.github/actions/setup
+        with:
+          javascript: 'true'
+          mise-tools: node pnpm python uv rust
+      - run: mise run rust-wasm-test
+
+  web-tests:
+    name: Web tests, build and USB sharing
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          lfs: true
+          persist-credentials: false
+      - name: Merge onto main
+        if: (inputs.merge || '') != ''
+        env:
+          MAIN: ${{ inputs.merge }}
+        run: *merge-onto-main
+      - uses: ./.github/actions/setup
+        with:
+          javascript: 'true'
+          mise-tools: node pnpm python uv rust
+      - run: mise run web-test
       - if: ${{ !cancelled() }}
         # The build reads the published release history from GitHub's API;
         # unauthenticated requests from shared runner addresses stall.
@@ -462,6 +505,8 @@ jobs:
         desktop-app,
         python-tests,
         javascript-tests,
+        rust-wasm-tests,
+        web-tests,
       ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
