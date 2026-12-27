@@ -38,13 +38,43 @@ jobs:
           persist-credentials: false
           submodules: recursive
           lfs: true
+      - name: Restore Homebrew download cache
+        id: brew-cache
+        if: runner.os == 'macOS'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-native-v1-${{ runner.os }}-${{ runner.arch }}-boost-jpeg-protobuf
       - if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_ENV_HINTS: '1'
         run: |
           brew install boost jpeg-turbo protobuf
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+      - name: Save Homebrew download cache
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/main' && steps.brew-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: ${{ steps.brew-cache.outputs.cache-primary-key }}
       - uses: ./.github/actions/setup
+        id: setup
       - name: Build and exercise installed native packages
         run: python scripts/distribution/native.py --platform ${{ matrix.platform }} --sha "$GITHUB_SHA" --out build/packages
+      - name: Save compiler cache bundle (non-x64 release platforms)
+        if: github.ref == 'refs/heads/main' && matrix.platform != 'linux-x64' && steps.setup.outputs.compiler-cache-save-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: ${{ steps.setup.outputs.compiler-cache-save-key }}
+      - name: Save C/C++ ccache bundle
+        if: github.ref == 'refs/heads/main' && steps.setup.outputs.ccache-save-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.setup.outputs.ccache-save-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.platform }}
