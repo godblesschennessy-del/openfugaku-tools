@@ -53,10 +53,66 @@ jobs:
           retention-days: 3
           compression-level: 0
 
-  javascript:
-    name: JavaScript package
+  javascript-webusb:
+    name: JavaScript WebUSB Wasm
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          javascript: 'true'
+      - name: Build WebUSB Wasm and TypeScript bindings
+        run: pnpm --filter fujimod run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-part-webusb
+          path: |
+            bindings/javascript/pkg/
+            bindings/javascript/dist/
+            bindings/javascript/.tools/webusb/linked-crates.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  javascript-simulation:
+    name: JavaScript simulation Wasm (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [webgl2, webgpu]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: true
+      - uses: ./.github/actions/setup
+        with:
+          javascript: 'true'
+      - name: Restore simulation Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/simulation -> target
+          prefix-key: v1-sim-${{ matrix.backend }}
+          cache-on-failure: true
+      - name: Build ${{ matrix.backend }} simulation Wasm
+        run: node crates/simulation/build-web.ts ${{ matrix.backend }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-part-sim-${{ matrix.backend }}
+          path: bindings/javascript/pkg/simulation/${{ matrix.backend }}/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  javascript-emulator:
+    name: JavaScript Emscripten emulator Wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,8 +122,61 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           javascript: 'true'
+      - name: Restore Unicorn Emscripten object cache
+        id: unicorn-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/emulator/unicorn
+          key: emsdk-unicorn-v1-${{ hashFiles('crates/emulator-cpu-unicorn/**', 'mise.toml') }}
+          restore-keys: emsdk-unicorn-v1-
+      - name: Build and stage emulator Wasm (all cores)
+        run: pnpm --filter fujimod run stage:emulator --perf
+      - name: Save Unicorn Emscripten object cache
+        if: github.ref == 'refs/heads/main' && steps.unicorn-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/emulator/unicorn
+          key: ${{ steps.unicorn-cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-part-emulator
+          path: |
+            bindings/javascript/dist/emulator/
+            target/emulator/linked-crates.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  javascript:
+    name: JavaScript package
+    needs: [javascript-webusb, javascript-simulation, javascript-emulator]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          javascript: 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: js-part-webusb
+          path: .
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: js-part-sim-webgl2
+          path: bindings/javascript/pkg/simulation/webgl2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: js-part-sim-webgpu
+          path: bindings/javascript/pkg/simulation/webgpu
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: js-part-emulator
+          path: .
       - name: Pack and exercise the installed JavaScript package
-        run: node scripts/distribution/javascript.ts --sha "$GITHUB_SHA" --out build/packages
+        run: node scripts/distribution/javascript.ts --prebuilt --sha "$GITHUB_SHA" --out build/packages
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-any

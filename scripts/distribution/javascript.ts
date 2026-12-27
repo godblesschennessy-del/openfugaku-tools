@@ -44,18 +44,19 @@ const emulatorFiles = [
   'NOTICE',
 ];
 
-export function options(args: string[]): { out: string; sha: string } {
+export function options(args: string[]): { out: string; sha: string; prebuilt: boolean } {
   const { values } = parseArgs({
     args,
     options: {
       out: { type: 'string' },
       sha: { type: 'string' },
+      prebuilt: { type: 'boolean', default: false },
     },
   });
   if (!values.out) throw new Error('--out is required.');
   if (!values.sha || !/^[0-9a-f]{40}$/.test(values.sha))
     throw new Error('--sha must be a full lowercase Git SHA.');
-  return { out: resolve(values.out), sha: values.sha };
+  return { out: resolve(values.out), sha: values.sha, prebuilt: values.prebuilt };
 }
 
 function run(command: string, args: string[], cwd = root): void {
@@ -122,7 +123,7 @@ export function stagePackage(source: string, destination: string, sha: string): 
   );
 }
 
-export function build(out: string, sha: string): string {
+export function build(out: string, sha: string, prebuilt = false): string {
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   if (head !== sha) throw new Error('--sha must match the checked-out source revision.');
   // The license inventory reads Cargo metadata offline. A target-filtered
@@ -143,12 +144,14 @@ export function build(out: string, sha: string): string {
       { cwd: root, stdio: ['ignore', 'ignore', 'inherit'] },
     );
   }
-  // Never package a previously instrumented or partially staged build.
-  rmSync(join(bindings, 'pkg'), { recursive: true, force: true });
-  rmSync(join(bindings, 'dist'), { recursive: true, force: true });
-  run('pnpm', ['--filter', 'fujimod', 'run', 'build']);
-  run(process.execPath, ['crates/simulation/build-web.ts']);
-  run('pnpm', ['--filter', 'fujimod', 'run', 'stage:emulator', '--perf']);
+  if (!prebuilt) {
+    // Never package a previously instrumented or partially staged build.
+    rmSync(join(bindings, 'pkg'), { recursive: true, force: true });
+    rmSync(join(bindings, 'dist'), { recursive: true, force: true });
+    run('pnpm', ['--filter', 'fujimod', 'run', 'build']);
+    run(process.execPath, ['crates/simulation/build-web.ts']);
+    run('pnpm', ['--filter', 'fujimod', 'run', 'stage:emulator', '--perf']);
+  }
   // The runtime builder refreshes the generated API before declarations are packaged.
   run('pnpm', ['exec', 'tsc', '-p', 'tsconfig.emulator.json'], bindings);
   const linkedDirectories: string[] = JSON.parse(
@@ -218,5 +221,5 @@ export function build(out: string, sha: string): string {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const selected = options(process.argv.slice(2));
-  console.log(build(selected.out, selected.sha));
+  console.log(build(selected.out, selected.sha, selected.prebuilt));
 }

@@ -14,6 +14,7 @@ import {
   hoistBindgenDeclarations,
   options,
   pinnedToolchain,
+  resolveBuildJobs,
   rustExports,
   shellWords,
   unicornCacheMatches,
@@ -245,4 +246,14 @@ await test('bindgen declarations move out of the Emscripten module interface', (
   );
   assert.doesNotMatch(module, /export default function/);
   assert.throws(() => hoistBindgenDeclarations('interface WasmModule {}'), /no BindgenModule/);
+});
+
+await test('build parallelism uses available cores by default and honors FUJIMOD_BUILD_JOBS', () => {
+  assert(resolveBuildJobs({}) >= 2);
+  assert.equal(resolveBuildJobs({ FUJIMOD_BUILD_JOBS: '8' }), 8);
+  assert.throws(() => resolveBuildJobs({ FUJIMOD_BUILD_JOBS: '0' }), /positive integer/);
+  const selected = options(['--out', '/tmp/emulator'], '/tmp/project');
+  const plan = buildPlan(selected, { FUJIMOD_BUILD_JOBS: '6', PATH: '/toolchain/bin' });
+  assert(plan.rust.includes('-j6'));
+  assert(plan.cmakeBuild.includes('-j6'));
 });
