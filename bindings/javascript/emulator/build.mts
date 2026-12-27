@@ -10,6 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
@@ -239,7 +240,19 @@ export function declarationModule(declarations: string): string {
   );
 }
 
+export function resolveBuildJobs(source: NodeJS.ProcessEnv): number {
+  const configured = source.FUJIMOD_BUILD_JOBS?.trim();
+  if (configured !== undefined && configured !== '') {
+    const parsed = Number(configured);
+    if (!Number.isSafeInteger(parsed) || parsed < 1)
+      throw new Error('FUJIMOD_BUILD_JOBS must be a positive integer.');
+    return parsed;
+  }
+  return Math.max(2, availableParallelism());
+}
+
 export function buildPlan(selected: BuildOptions, source: NodeJS.ProcessEnv): BuildPlan {
+  const jobs = resolveBuildJobs(source);
   const out = resolve(selected.out);
   const target = join(out, 'rust');
   const unicorn = join(out, 'unicorn');
@@ -282,7 +295,7 @@ export function buildPlan(selected: BuildOptions, source: NodeJS.ProcessEnv): Bu
     '-Zbuild-std=std,panic_abort',
     'build',
     '--locked',
-    '-j2',
+    `-j${jobs}`,
     '--profile',
     'release-web',
     '--lib',
@@ -311,7 +324,7 @@ export function buildPlan(selected: BuildOptions, source: NodeJS.ProcessEnv): Bu
     '-DBUILD_SHARED_LIBS=OFF',
     `-DCMAKE_C_FLAGS=${cFlags.join(' ')}`,
   ];
-  const cmakeBuild = ['ninja', '-j2', '-C', unicorn, 'unicorn'];
+  const cmakeBuild = ['ninja', `-j${jobs}`, '-C', unicorn, 'unicorn'];
   const link = [
     'emcc',
     join(target, 'wasm32-unknown-emscripten/release-web/libfujimod_emulator_javascript.a'),
@@ -561,7 +574,7 @@ export function build(selected: BuildOptions) {
       '-Zbuild-std=std,panic_abort',
       'rustc',
       '--locked',
-      '-j2',
+      `-j${resolveBuildJobs(process.env)}`,
       '--profile',
       'release-web',
       '--lib',

@@ -17,3 +17,9 @@ await test('JavaScript distribution requires an output directory and a full sour
 await test('JavaScript distribution refuses a mismatched revision before building', () => {
   assert.throws(() => build('target/distribution', '0'.repeat(40)), /checked-out source revision/);
 });
+
+await test('JavaScript distribution accepts --prebuilt for fanned-out CI assembly', () => {
+  const sha = '1a'.repeat(20);
+  assert.equal(options(['--out', 'target/packages', '--sha', sha]).prebuilt, false);
+  assert.equal(options(['--out', 'target/packages', '--sha', sha, '--prebuilt']).prebuilt, true);
+});
