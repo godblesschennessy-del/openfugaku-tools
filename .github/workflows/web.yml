@@ -23,15 +23,44 @@ jobs:
           node-version: '26.12.0'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-web-rust
+          workspaces: |
+            . -> target
+            crates/simulation -> target
+      - id: wasm-bindgen-ver
+        working-directory: .
+        run: |
+          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: wasm-bindgen-cache
+        with:
+          path: target/tooling/bin
+          key: wasm-bindgen-${{ runner.os }}-${{ runner.arch }}-${{ steps.wasm-bindgen-ver.outputs.version }}
       - name: Set up USB Wasm tools
         working-directory: .
+        env:
+          CACHED: ${{ steps.wasm-bindgen-cache.outputs.cache-hit }}
         run: |
           rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
           rustup default 1.99.1
           pnpm install --frozen-lockfile
-          pnpm --filter fujimod run setup:tooling
+          if [ "$CACHED" != true ]; then pnpm --filter fujimod run setup:tooling; fi
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-web-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - name: Install browser test runtimes
-        run: pnpm --filter fujimod-web exec playwright install --with-deps chromium webkit
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            pnpm --filter fujimod-web exec playwright install-deps chromium webkit
+          else
+            pnpm --filter fujimod-web exec playwright install --with-deps chromium webkit
+          fi
       - run: pnpm --filter fujimod-web run check
       - name: Check USB protocol core
         working-directory: .
@@ -43,5 +72,17 @@ jobs:
       - run: pnpm --filter fujimod-web run build
         env:
           GH_TOKEN: ${{ github.token }}
+          FUJIMOD_SIGNAL_URL: wss://share.fujimod.com/usb-proxy/signal
       - run: pnpm --filter fujimod-web run test:prerender
       - run: pnpm --filter fujimod-web run test:dev-tools:browser
+      - name: Upload built web artifacts for downstream deploy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-prebuilt
+          path: |
+            bindings/javascript/pkg/
+            bindings/javascript/dist/
+            apps/web/dist/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
