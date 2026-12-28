@@ -21,7 +21,7 @@ import type {
   Scene,
 } from '@fujimod/emulator-ui/engine/api';
 import { loadImageScene, loadRafScene } from './image-scene';
-import { savedBootSupported } from './saved-boot';
+import { SAVED_BOOT_FIRMWARE, savedBootLaunch, savedBootSupported } from './saved-boot';
 import { EngineError, faultFrom, type EngineFault } from '@fujimod/emulator-ui/engine/fault';
 import type { CameraPerformance } from '@fujimod/emulator-ui/engine/performance';
 import type { ReportSubmission } from '@fujimod/emulator-ui/engine/report';
@@ -271,18 +271,23 @@ export class WasmEngine implements Engine {
     const scene = this.sceneInput
       ? (this.selectedScene ?? (await this.loadDefaultScene()))
       : undefined;
-    const inputs = await this.rpc<ControlInput[]>(
-      {
-        action: 'boot',
-        dat,
-        config: this.absolute(config),
-        files,
-        scene,
-        seedIdentity,
-        savedBoot: savedBootSupported(navigator),
-      },
-      [dat],
-    );
+    const launch = (savedBoot: boolean) =>
+      this.rpc<ControlInput[]>(
+        {
+          action: 'boot',
+          dat,
+          config: this.absolute(config),
+          files,
+          scene,
+          seedIdentity,
+          savedBoot,
+        },
+        [dat],
+      );
+    const inputs = await (SAVED_BOOT_FIRMWARE.has(config.firmwareId) &&
+    savedBootSupported(navigator)
+      ? savedBootLaunch(launch)
+      : launch(false));
     if (this.selectedScene === scene && scene && 'raf' in scene) this.selectedScene = null;
     this.booted = true;
     return inputs;
