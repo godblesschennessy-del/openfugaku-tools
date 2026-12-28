@@ -10,6 +10,12 @@ import { CameraStore } from '../cameras/store';
 import { digest } from './identity';
 import { diagnosticReport } from './diagnostics';
 import { PresentedDisplay } from './presented-display';
+import {
+  SAVED_BOOT_FIRMWARE,
+  type SavedBoot,
+  type SavedBootPoint,
+  type SavedBootStore,
+} from './saved-boot';
 import { faultFrom } from '@fujimod/emulator-ui/engine/fault';
 import {
   createCamera,
@@ -38,8 +44,17 @@ interface Loaded {
   module: EmulatorModule;
   manifest: EmulatorManifest;
   identity: string;
+  /** Digest of the generated module text that accompanies the binary. */
+  moduleIdentity?: () => Promise<string>;
   dmpWebGpu?: DmpWebGpuModule;
   loadTimings?: ReturnType<HostTimings['snapshot']>;
+}
+/** Where finished boots are kept, and how one is written without holding up the camera. */
+export interface SavedBoots {
+  store: Pick<SavedBootStore, 'attempt' | 'discard' | 'find' | 'room'>;
+  /** Names this worker's own code: a changed boot sequence must not restore an older one's boot. */
+  code: string;
+  write: (point: SavedBootPoint, snapshot: Uint8Array) => void;
 }
 interface DmpWebGpuModule {
   render_request(
@@ -138,6 +153,13 @@ export async function loadWasm(
     module,
     manifest,
     identity,
+    // The import above filled the HTTP cache with the text it ran.
+    moduleIdentity: async () => {
+      const url = new URL(manifest.module, new URL('wasm.json', bundle));
+      const response = await fetch(url, { cache: 'force-cache' });
+      if (!response.ok) throw Error('Wasm module text is unavailable.');
+      return digest(await response.arrayBuffer());
+    },
     dmpWebGpu,
     loadTimings: timing.snapshot(),
   };
@@ -202,10 +224,13 @@ export class WasmWorkerRuntime {
   private release?: () => void;
   private leased?: Promise<void>;
   private runtimeKey = '';
+  /** This camera came from a saved boot. */
+  private restoredBoot = false;
   constructor(
     private send: Send,
     private loader = loadWasm,
     private cameras: Pick<CameraStore, 'saved' | 'save'> = new CameraStore(),
+    private boots?: SavedBoots,
   ) {
     const transport = send;
     this.send = (event, transfer) =>
@@ -239,10 +264,7 @@ export class WasmWorkerRuntime {
           message.request.action === 'boot' ||
           isGuestExecutionError(error) ||
           error instanceof WebAssembly.RuntimeError;
-        if (fatal) {
-          this.failed = true;
-          this.stop();
-        }
+        if (fatal) this.halt();
         this.send({
           type: 'error',
           serial: message.serial,
@@ -338,6 +360,7 @@ export class WasmWorkerRuntime {
         request.files,
         request.scene,
         request.seedIdentity,
+        request.savedBoot,
       );
     if (request.action === 'load_snapshot') return this.loadSnapshot(request.bytes, request.config);
     if (request.action === 'error_report') return this.errorReport();
@@ -485,7 +508,8 @@ export class WasmWorkerRuntime {
       case 'device_states':
         return s.deviceStates(request.kind);
       case 'save':
-        return this.save();
+        await this.save();
+        return;
       case 'replay': {
         if (!this.replayMode) throw Error('Replay requires replay execution mode.');
         for (const step of request.steps) await this.replayStep(step);
@@ -557,18 +581,16 @@ export class WasmWorkerRuntime {
     files: CardFile[],
     scene: Scene | undefined,
     seedIdentity: { path: string; sha256: string }[],
+    savedBoot = false,
   ) {
     if (this.camera) throw Error('Wasm worker already booted.');
     this.config = config;
     let saved = config.camera ? await this.cameras.saved(config.camera.id) : undefined;
     this.scene = scene && 'rgb' in scene ? scene : undefined;
     this.send({ type: 'progress', message: 'Loading Wasm runtime…' });
-    const { module, manifest, identity, loadTimings, dmpWebGpu } = await this.prepare(
-      config.bundle,
-    );
-    this.loadTimings = loadTimings;
-    this.module = module;
-    this.dmpWebGpu = dmpWebGpu;
+    const loaded = await this.prepare(config.bundle);
+    const { manifest, identity } = loaded;
+    this.adopt(loaded);
     this.manifest = manifest;
     this.display = manifest.displays ? new PresentedDisplay(manifest.displays) : undefined;
     this.runtimeKey = await this.timings.measureAsync('runtimeIdentity', async () =>
@@ -592,6 +614,26 @@ export class WasmWorkerRuntime {
       assets: [loadingStep('build', 'loading')],
     });
     this.replayMode = config.execution?.mode === 'replay';
+    let bootKey =
+      savedBoot && !files.length && !scene && !seedIdentity.length
+        ? await this.savedBootKey(config, loaded)
+        : undefined;
+    if (bootKey && saved?.poweredOn) {
+      const restored = await this.restoreBoot(bootKey, saved.durable, config);
+      if (restored === 'restored') {
+        this.send({
+          type: 'progress',
+          message: 'Booting camera…',
+          assets: [loadingStep('build', 'complete'), loadingStep('boot', 'complete')],
+        });
+        this.begin();
+        await this.autoSave();
+        return this.initialInputs();
+      }
+      // One failed restore is enough for this launch: boot, and keep nothing.
+      if (restored === 'failed') bootKey = undefined;
+    }
+    const module = this.module!;
     const now = new Date();
     const clockSeconds2000 = this.replayMode
       ? config.execution?.clockSeconds2000
@@ -692,12 +734,139 @@ export class WasmWorkerRuntime {
       message: 'Booting camera…',
       assets: [loadingStep('boot', 'complete')],
     });
-    const inputs = (this.state?.inputs ?? manifest.inputs ?? []).map((input) => ({
+    const inputs = this.initialInputs();
+    if (config.camera && !this.replayMode) {
+      // The kept camera is the one just booted: hold it still until it is captured.
+      if (bootKey) this.stop();
+      const durable = await this.autoSave();
+      if (bootKey) {
+        const key = bootKey;
+        // After this boot's reply, so the launch does not wait for it.
+        this.enqueue(() => this.keepBoot(key, durable));
+      }
+    }
+    return inputs;
+  }
+  private initialInputs() {
+    return (this.state?.inputs ?? this.manifest?.inputs ?? []).map((input) => ({
       ...input,
       initial: this.state?.positions[input.id] ?? input.initial,
     }));
-    if (config.camera && !this.replayMode) await this.autoSave();
-    return inputs;
+  }
+  private adopt({ module, dmpWebGpu, loadTimings }: Loaded) {
+    this.module = module;
+    this.dmpWebGpu = dmpWebGpu;
+    this.loadTimings = loadTimings;
+  }
+  /**
+   * Digest of everything the boot depends on besides the camera's storage, or
+   * undefined for a launch that must boot normally. Only an application start
+   * qualifies: it takes no host clock or language, so the inputs named here and
+   * in the runtime key are all there are.
+   */
+  private async savedBootKey(config: EngineConfig, loaded: Loaded): Promise<string | undefined> {
+    const { manifest, moduleIdentity, dmpWebGpu } = loaded;
+    if (
+      !this.boots ||
+      !moduleIdentity ||
+      !SAVED_BOOT_FIRMWARE.has(config.firmwareId) ||
+      manifest.construction !== 'application' ||
+      manifest.usb ||
+      dmpWebGpu ||
+      !config.camera ||
+      config.restart ||
+      config.execution ||
+      config.bootInputs?.length ||
+      Object.keys(config.initialPositions ?? {}).length
+    )
+      return undefined;
+    try {
+      const parts = [this.boots.code, await moduleIdentity(), this.runtimeKey, config.sceneInput];
+      return await digest(new TextEncoder().encode(JSON.stringify(parts)));
+    } catch (error) {
+      console.warn('Booting without a saved boot:', error);
+      return undefined;
+    }
+  }
+  /** Restore the boot kept for this key and storage, or leave a runtime ready for a normal boot. */
+  private async restoreBoot(
+    key: string,
+    durable: ArrayBuffer,
+    config: EngineConfig,
+  ): Promise<'restored' | 'absent' | 'failed'> {
+    const { store } = this.boots!;
+    let found: SavedBoot | undefined;
+    try {
+      const storage = await digest(durable);
+      const restored = await store.attempt(key, 'restore', async () => {
+        found = await store.find(config.firmwareId, key, storage);
+        if (!found) return false;
+        const session = this.timings.measure('restoreBoot', () =>
+          this.module!.Camera.fromSnapshot(found!.snapshot),
+        );
+        const status = session.status();
+        const media = session.save();
+        if (
+          status.failed ||
+          status.supplyOn === false ||
+          String(status.ticks) !== found.ticks ||
+          String(status.instructions) !== found.instructions ||
+          !media.poweredOn ||
+          (await digest(media.durable.slice())) !== storage
+        )
+          throw Error('The restored camera differs from the one that was kept.');
+        this.camera = session;
+        return true;
+      });
+      this.restoredBoot = !!restored;
+      return restored ? 'restored' : 'absent';
+    } catch (error) {
+      console.warn('Booting normally instead of restoring:', error);
+      await store.discard();
+      if (found) {
+        // A trap or a full heap can leave the module unusable. Boot in a fresh one.
+        this.loaded = undefined;
+        this.adopt(await this.prepare(config.bundle));
+      }
+      return 'failed';
+    }
+  }
+  /** Capture the camera that just booted and hand it to the writer, then let it run. */
+  private async keepBoot(key: string, durable: ArrayBuffer | undefined) {
+    const { store, write } = this.boots!;
+    try {
+      const s = this.require();
+      const status = s.status();
+      if (!durable || this.failed || this.state?.poweredOn === false || status.supplyOn === false)
+        return;
+      if (!(await store.room())) return;
+      const storage = await digest(durable);
+      const snapshot = await store.attempt(key, 'capture', async () =>
+        this.timings.measure('captureBoot', () => s.exportSnapshot().snapshot),
+      );
+      if (snapshot)
+        write(
+          {
+            firmwareId: this.config!.firmwareId,
+            key,
+            storage,
+            ticks: String(status.ticks),
+            instructions: String(status.instructions),
+          },
+          snapshot,
+        );
+    } catch (error) {
+      console.warn('This boot is not kept:', error);
+    } finally {
+      this.rebase();
+      this.start();
+    }
+  }
+  /** Stop a camera that failed. A restored one is not restored again. */
+  private halt() {
+    this.failed = true;
+    this.stop();
+    if (this.restoredBoot) void this.boots?.store.discard();
   }
   private async coldChange(change: () => void, held: BootInput[] = []) {
     const wasLive = this.live;
@@ -764,9 +933,13 @@ export class WasmWorkerRuntime {
         await this.runUntil(origin + BigInt(firstBoot.ticks), reportProgress);
       }
     }
+    this.begin();
+  }
+  /** Present a camera that stands at the end of its boot, and run it. */
+  private begin() {
     this.observeCurrent();
     this.started = performance.now();
-    this.startedTicks = s.status().ticks;
+    this.startedTicks = this.require().status().ticks;
     this.speedSamples = [{ wall: this.started, ticks: this.startedTicks }];
     this.rebase();
     if (this.recordHistory()) this.captureCheckpoint();
@@ -823,8 +996,7 @@ export class WasmWorkerRuntime {
               }
             } else if (performance.now() >= this.nextSave) await this.autoSave();
           } catch (error) {
-            this.failed = true;
-            this.stop();
+            this.halt();
             this.send({
               type: 'error',
               error: error instanceof Error ? error.message : String(error),
@@ -995,30 +1167,43 @@ export class WasmWorkerRuntime {
       this.send({ type: 'frame', bitmap, width, height, sequence }, [bitmap]);
     }
   }
-  private async autoSave() {
+  /** The durable bytes now published, or undefined when they could not be saved. */
+  private async autoSave(): Promise<ArrayBuffer | undefined> {
     try {
-      await this.save();
+      const durable = await this.save();
       this.nextSave = performance.now() + 30000;
+      return durable;
     } catch {
       this.nextSave = performance.now() + 10000;
+      return undefined;
     }
   }
-  private async save() {
+  private async save(): Promise<ArrayBuffer> {
     const camera = this.config?.camera;
     try {
       if (!camera) throw Error('This session does not belong to a saved camera.');
       if (this.failed) throw Error('The stopped camera cannot replace its last good save.');
       const result = this.require().save();
-      const record = await this.cameras.save(camera.id, camera.revision, {
-        durable: result.durable.slice().buffer,
-        runtimeKey: this.runtimeKey,
-        poweredOn: result.poweredOn,
-        positions: result.positions,
-        modEnabled: camera.modEnabled,
+      const durable = result.durable.slice().buffer;
+      const publish = () =>
+        this.cameras.save(camera.id, camera.revision, {
+          durable,
+          runtimeKey: this.runtimeKey,
+          poweredOn: result.poweredOn,
+          positions: result.positions,
+          modEnabled: camera.modEnabled,
+        });
+      const record = await publish().catch(async (error: unknown) => {
+        // A camera's own save outranks a saved boot: give its room back and try once more.
+        if (!this.boots || !(error instanceof DOMException) || error.name !== 'QuotaExceededError')
+          throw error;
+        await this.boots.store.discard();
+        return publish();
       });
       camera.revision = record.revision;
       this.nextSave = performance.now() + 30000;
       this.send({ type: 'saved', savedAt: record.savedAt, revision: record.revision });
+      return durable;
     } catch (error) {
       this.send({ type: 'saved', error: String(error) });
       throw error;
