@@ -23,6 +23,11 @@ CBOR. Reopening restores committed SD/NAND storage, external power state and
 persistent control positions before any guest instruction. CPU/RAM/device
 contexts stay volatile. Camera firmware is retained separately in IndexedDB.
 
+A camera listed in `SAVED_BOOT_FIRMWARE` (`engine/saved-boot.ts`) also keeps one
+saved boot: the complete machine as it stood when its boot finished. The next
+launch restores it when nothing the boot depended on has changed; see
+`engine/WASM.md`. It is a disposable copy, never the camera's own save.
+
 `tests/engine-storage.browser.ts` checks real worker OPFS publication, stale
 revisions, quota failures, generation cleanup and reload in Chromium and WebKit.
 

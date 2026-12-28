@@ -55,6 +55,22 @@ inputs from the archive. Loading defaults to paused replay mode. Select
 input is applied while loading. The runtime validates the archive schema, binary
 hashes, execution topology, processor model, clocks and device configuration.
 
+A saved boot is the same archive, compressed in OPFS under `saved-boots/` at the end
+of a normal boot of a body in `SAVED_BOOT_FIRMWARE`, before the camera is handed
+over. A later launch restores it. Its file name is a digest of the worker's code, the
+generated module and Wasm binary, the firmware, the whole runtime manifest and the
+camera's durable storage, so any change means a normal boot, which replaces it.
+Launches with card files, a scene, chosen switch positions, execution options or a
+restart boot normally. If restoring or capturing fails, the launch boots in a fresh
+module and that build keeps no boot. The browser holds one saved boot, at most
+128 MiB, and only writes it while 1 GiB of storage stays free. Phones, tablets,
+computers that report under 16 GB and the development server do not use it. A tab that
+dies during a launch turns it off for a day; reloading or closing the page does not.
+It contains camera firmware: it is never uploaded or added to a report.
+
+Add a body to the list only after comparing a restored camera with a booted one,
+before and after input, and only if its boot takes no host clock.
+
 The JavaScript binding exposes `Camera.fromSnapshot(bytes)` and
 `Camera.exportSnapshot()`. Node callers can use `openSnapshot(modulePath, snapshotPath)`.
 The development route `/__wasm-snapshot` verifies a report archive against fresh

@@ -21,6 +21,8 @@ export type WasmRequest =
       files: CardFile[];
       scene?: Scene;
       seedIdentity: { path: string; sha256: string }[];
+      /** This device may restore a boot it kept earlier, and keep this one. */
+      savedBoot?: boolean;
     }
   | { action: 'press'; id: string; stage?: string }
   | { action: 'release'; id: string }
